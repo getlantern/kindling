@@ -159,11 +159,12 @@ func TestWithProxyless_BlockedDomainDoesNotSinkSibling(t *testing.T) {
 // space, and several at once overran the iOS extension's 50 MB jetsam cap.
 func TestWithProxyless_SearchIsSingleFlight(t *testing.T) {
 	var searches atomic.Int32
+	var failing atomic.Bool // succeeding dials, so none counts toward eviction
 	release := make(chan struct{})
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
 		searches.Add(1)
 		<-release
-		return dialedStreamDialer{}, nil
+		return switchableDialer{&failing}, nil
 	})
 
 	k, err := NewKindling("test", WithProxyless("example.com"))
@@ -196,8 +197,8 @@ func TestWithProxyless_SearchIsSingleFlight(t *testing.T) {
 		t.Errorf("searches = %d; want 1 shared by all %d dials", got, dialers)
 	}
 	for i, err := range errs {
-		if !errors.Is(err, errStubDialed) {
-			t.Errorf("dial %d error = %v; want %v", i, err, errStubDialed)
+		if err != nil {
+			t.Errorf("dial %d error = %v; want the search's dialer to succeed", i, err)
 		}
 	}
 }
@@ -381,5 +382,87 @@ func TestWithProxyless_CanceledDialsDontCount(t *testing.T) {
 	}
 	if got := searches.Load(); got != 1 {
 		t.Errorf("searches = %d; want 1 (canceled dials must not count)", got)
+	}
+}
+
+// A host that isn't configured borrows the first domain's strategy; its
+// failures must not evict that strategy, which re-searching can't fix for it.
+func TestWithProxyless_FallbackHostFailuresDontEvict(t *testing.T) {
+	var searches atomic.Int32
+	var failing atomic.Bool
+	failing.Store(true)
+	stubSearch(t, func(string) (transport.StreamDialer, error) {
+		searches.Add(1)
+		return switchableDialer{&failing}, nil
+	})
+	k, err := NewKindling("test", WithProxyless("example.com"))
+	if err != nil {
+		t.Fatalf("NewKindling() error = %v", err)
+	}
+	for range maxCachedDialFailures * 2 {
+		_ = dialSmart(t, k, "unlisted.example.org:443")
+	}
+	failing.Store(false)
+	if err := dialSmart(t, k, "example.com:443"); err != nil {
+		t.Fatalf("configured dial error = %v", err)
+	}
+	if got := searches.Load(); got != 1 {
+		t.Errorf("searches = %d; want 1 (fallback dials must not count)", got)
+	}
+}
+
+// When evicting a strategy leads to a search that fails, as for a host that is
+// down, the old strategy goes back in place and is not evicted again until
+// evictionCooldown has passed: one search per cooldown, not one per dial.
+func TestWithProxyless_FailedReSearchRestoresAndCoolsDown(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0)
+	origNow := now
+	now = func() time.Time { return clock }
+	t.Cleanup(func() { now = origNow })
+
+	var searches atomic.Int32
+	var searchFails, failing atomic.Bool
+	stubSearch(t, func(string) (transport.StreamDialer, error) {
+		searches.Add(1)
+		if searchFails.Load() {
+			return nil, errors.New("probe failed")
+		}
+		return switchableDialer{&failing}, nil
+	})
+	k, err := NewKindling("test", WithProxyless("example.com"))
+	if err != nil {
+		t.Fatalf("NewKindling() error = %v", err)
+	}
+	if err := dialSmart(t, k, "example.com:443"); err != nil {
+		t.Fatalf("first dial error = %v", err)
+	}
+
+	// The host goes down: every strategy fails, so does the re-search.
+	failing.Store(true)
+	searchFails.Store(true)
+	for range maxCachedDialFailures {
+		_ = dialSmart(t, k, "example.com:443")
+	}
+	// This dial joins the re-search, which fails and restores the old strategy.
+	if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errStrategyBroken) {
+		t.Fatalf("dial during failed re-search error = %v; want the restored strategy's %v", err, errStrategyBroken)
+	}
+	if got := searches.Load(); got != 2 {
+		t.Fatalf("searches after eviction = %d; want 2", got)
+	}
+	for range maxCachedDialFailures * 3 {
+		_ = dialSmart(t, k, "example.com:443")
+	}
+	if got := searches.Load(); got != 2 {
+		t.Fatalf("searches within the cooldown = %d; want 2 (no re-search)", got)
+	}
+
+	// After the cooldown the strategy can be evicted, and searched, again.
+	clock = clock.Add(evictionCooldown)
+	for range maxCachedDialFailures + 1 {
+		_ = dialSmart(t, k, "example.com:443")
+	}
+	if got := searches.Load(); got != 3 {
+		t.Errorf("searches after the cooldown = %d; want 3", got)
 	}
 }
