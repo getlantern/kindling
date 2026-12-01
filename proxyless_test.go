@@ -290,39 +290,51 @@ type pipeStreamConn struct{ net.Conn }
 func (pipeStreamConn) CloseRead() error  { return nil }
 func (pipeStreamConn) CloseWrite() error { return nil }
 
+// waitSearches waits for searches to reach want, since a refresh runs in the
+// background, then holds briefly to catch one past it.
+func waitSearches(t *testing.T, searches *atomic.Int32, want int32, when string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for searches.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := searches.Load(); got != want {
+		t.Fatalf("searches %s = %d; want %d", when, got, want)
+	}
+}
+
 // A cached strategy can stop working for every dial, e.g. disorder once a VPN
 // routes the base dialer through a local proxy. After maxCachedDialFailures in
-// a row it is forgotten, and the next dial searches again.
-func TestWithProxyless_FailingStrategyIsSearchedAgain(t *testing.T) {
+// a row a search runs in the background, and its strategy replaces the cached
+// one.
+func TestWithProxyless_RefreshReplacesBrokenStrategy(t *testing.T) {
 	var searches atomic.Int32
-	var failing atomic.Bool
+	var oldBroken, newBroken atomic.Bool
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
-		searches.Add(1)
-		return switchableDialer{&failing}, nil
+		if searches.Add(1) == 1 {
+			return switchableDialer{&oldBroken}, nil
+		}
+		return switchableDialer{&newBroken}, nil
 	})
 	k, err := NewKindling("test", WithProxyless("example.com"))
 	if err != nil {
 		t.Fatalf("NewKindling() error = %v", err)
 	}
-
 	if err := dialSmart(t, k, "example.com:443"); err != nil {
 		t.Fatalf("first dial error = %v", err)
 	}
-	failing.Store(true)
-	for i := range maxCachedDialFailures {
+	oldBroken.Store(true)
+	for i := range maxCachedDialFailures - 1 {
 		if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errStrategyBroken) {
 			t.Fatalf("failing dial %d error = %v; want %v", i, err, errStrategyBroken)
 		}
 	}
-	if got := searches.Load(); got != 1 {
-		t.Fatalf("searches before the threshold is crossed by a new dial = %d; want 1", got)
-	}
-	failing.Store(false)
+	waitSearches(t, &searches, 1, "below the threshold")
+	_ = dialSmart(t, k, "example.com:443")
+	waitSearches(t, &searches, 2, "after the threshold")
 	if err := dialSmart(t, k, "example.com:443"); err != nil {
-		t.Fatalf("dial after re-search error = %v", err)
-	}
-	if got := searches.Load(); got != 2 {
-		t.Errorf("searches = %d; want 2 (the failing strategy must be searched again)", got)
+		t.Errorf("dial after refresh error = %v; want the new strategy to be used", err)
 	}
 }
 
@@ -349,9 +361,7 @@ func TestWithProxyless_SuccessResetsFailureRun(t *testing.T) {
 			t.Fatalf("round %d: successful dial error = %v", round, err)
 		}
 	}
-	if got := searches.Load(); got != 1 {
-		t.Errorf("searches = %d; want 1 (no run reached %d failures)", got, maxCachedDialFailures)
-	}
+	waitSearches(t, &searches, 1, "with no run reaching the threshold")
 }
 
 // A dial whose caller gave up says nothing about the strategy.
@@ -374,20 +384,12 @@ func TestWithProxyless_CanceledDialsDontCount(t *testing.T) {
 	for range maxCachedDialFailures * 2 {
 		_ = dialSmartCtx(t, ctx, k, "example.com:443")
 	}
-	// A live dial joins any search the canceled ones started, so a wrongly
-	// counted failure shows up in searches rather than racing the check.
-	failing.Store(false)
-	if err := dialSmart(t, k, "example.com:443"); err != nil {
-		t.Fatalf("live dial error = %v", err)
-	}
-	if got := searches.Load(); got != 1 {
-		t.Errorf("searches = %d; want 1 (canceled dials must not count)", got)
-	}
+	waitSearches(t, &searches, 1, "after canceled dials")
 }
 
 // A host that isn't configured borrows the first domain's strategy; its
-// failures must not evict that strategy, which re-searching can't fix for it.
-func TestWithProxyless_FallbackHostFailuresDontEvict(t *testing.T) {
+// failures must not refresh that strategy, which searching can't fix for it.
+func TestWithProxyless_FallbackHostFailuresDontCount(t *testing.T) {
 	var searches atomic.Int32
 	var failing atomic.Bool
 	failing.Store(true)
@@ -402,31 +404,26 @@ func TestWithProxyless_FallbackHostFailuresDontEvict(t *testing.T) {
 	for range maxCachedDialFailures * 2 {
 		_ = dialSmart(t, k, "unlisted.example.org:443")
 	}
-	failing.Store(false)
-	if err := dialSmart(t, k, "example.com:443"); err != nil {
-		t.Fatalf("configured dial error = %v", err)
-	}
-	if got := searches.Load(); got != 1 {
-		t.Errorf("searches = %d; want 1 (fallback dials must not count)", got)
-	}
+	waitSearches(t, &searches, 1, "after fallback dials")
 }
 
-// When the search after an eviction fails, as for a host that is down, dials
-// fail fast with its error and the next search waits for a backoff that doubles
-// on each failure and resets on success: one search per backoff, not per dial.
-func TestWithProxyless_FailedReSearchBacksOff(t *testing.T) {
+// When the host is down, or the network is, every strategy fails and so does a
+// refresh. The cached strategy stays in use, so dials work again as soon as
+// the network does, and refreshes back off: 30s, doubling, reset on success.
+func TestWithProxyless_FailedRefreshKeepsStrategyAndBacksOff(t *testing.T) {
+	var mu sync.Mutex
 	clock := time.Unix(1_800_000_000, 0)
 	origNow := now
-	now = func() time.Time { return clock }
+	now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	advance := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
 	t.Cleanup(func() { now = origNow })
 
 	var searches atomic.Int32
 	var searchFails, failing atomic.Bool
-	errProbe := errors.New("probe failed")
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
 		searches.Add(1)
 		if searchFails.Load() {
-			return nil, errProbe
+			return nil, errors.New("probe failed")
 		}
 		return switchableDialer{&failing}, nil
 	})
@@ -437,55 +434,39 @@ func TestWithProxyless_FailedReSearchBacksOff(t *testing.T) {
 	if err := dialSmart(t, k, "example.com:443"); err != nil {
 		t.Fatalf("first dial error = %v", err)
 	}
-	expectSearches := func(want int32, when string) {
-		t.Helper()
-		if got := searches.Load(); got != want {
-			t.Fatalf("searches %s = %d; want %d", when, got, want)
-		}
-	}
 
-	// The host goes down: every strategy fails, and so does the re-search.
 	failing.Store(true)
 	searchFails.Store(true)
 	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	// The third failure evicted; this dial starts the re-search, which fails.
-	if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errProbe) {
-		t.Fatalf("dial starting the re-search error = %v; want %v", err, errProbe)
-	}
-	expectSearches(2, "after the eviction")
+	waitSearches(t, &searches, 2, "after the first run of failures")
 	for range 5 {
-		if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errProbe) {
-			t.Fatalf("dial during backoff error = %v; want it to fail fast with %v", err, errProbe)
+		if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errStrategyBroken) {
+			t.Fatalf("dial during backoff error = %v; want the cached strategy tried (%v)", err, errStrategyBroken)
 		}
 	}
-	expectSearches(2, "within the first backoff")
+	waitSearches(t, &searches, 2, "within the first backoff")
 
-	// The backoff doubles while searches keep failing.
-	clock = clock.Add(minSearchBackoff)
+	advance(minSearchBackoff)
 	_ = dialSmart(t, k, "example.com:443")
-	expectSearches(3, "after the first backoff")
-	clock = clock.Add(minSearchBackoff)
+	waitSearches(t, &searches, 3, "after the first backoff")
+	advance(minSearchBackoff)
 	_ = dialSmart(t, k, "example.com:443")
-	expectSearches(3, "within the doubled backoff")
+	waitSearches(t, &searches, 3, "within the doubled backoff")
 
-	// The host recovers: the next search succeeds and resets the backoff.
-	clock = clock.Add(minSearchBackoff)
-	searchFails.Store(false)
+	// The network comes back: the cached strategy works at once, and the
+	// success resets the backoff.
 	failing.Store(false)
 	if err := dialSmart(t, k, "example.com:443"); err != nil {
-		t.Fatalf("dial after recovery error = %v", err)
+		t.Fatalf("dial after recovery error = %v; want the cached strategy to work", err)
 	}
-	expectSearches(4, "after recovery")
 	failing.Store(true)
-	searchFails.Store(true)
 	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
+	waitSearches(t, &searches, 4, "after a reset backoff")
+	// Synchronize with the refresh's last read of now, under the search's lock,
+	// before Cleanup restores it.
 	_ = dialSmart(t, k, "example.com:443")
-	expectSearches(5, "after a second eviction")
-	clock = clock.Add(minSearchBackoff)
-	_ = dialSmart(t, k, "example.com:443")
-	expectSearches(6, "after a reset backoff")
 }

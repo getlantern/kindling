@@ -20,17 +20,18 @@ import (
 const smartSearchTimeout = 60 * time.Second
 
 // maxCachedDialFailures is how many dials in a row a cached strategy may fail
-// before it is forgotten and the next dial searches again. A strategy can stop
-// working without the search knowing: one that needs the raw socket (disorder)
-// wins while the caller's dialer still returns one, then fails every dial once
-// it no longer does, e.g. after a VPN starts routing through a local proxy.
+// before a search for a better one starts in the background. A strategy can
+// stop working without the search knowing: one that needs the raw socket
+// (disorder) wins while the caller's dialer still returns one, then fails
+// every dial once it no longer does, e.g. after a VPN starts routing through a
+// local proxy.
 const maxCachedDialFailures = 3
 
-// After an eviction, a failed search holds off the next one for a backoff that
-// starts at minSearchBackoff and doubles to maxSearchBackoff, resetting when a
-// search succeeds. Meanwhile dials fail fast with the last search's error. A
-// host that is down then costs one search per backoff, not one per dial, and a
-// search that failed while the network was settling is retried soon.
+// A failed background search holds off the next for a backoff that starts at
+// minSearchBackoff and doubles to maxSearchBackoff. A successful dial or
+// search resets it. The cached strategy stays in use throughout, so a host that
+// is down costs one search per backoff, and dials work again as soon as the
+// network does.
 var (
 	minSearchBackoff = 30 * time.Second
 	maxSearchBackoff = 5 * time.Minute
@@ -122,18 +123,18 @@ func (l *lazySmartDialer) searchFor(addr string) (search *smartSearch, matched b
 
 // smartSearch owns one domain's strategy search. Searches are single-flight:
 // callers arriving while one runs join it instead of starting a second.
+//
+// Once a search succeeds its strategy stays cached; it is only ever replaced,
+// by a background search that a run of failed dials starts (refresh).
 type smartSearch struct {
 	build func() (transport.StreamDialer, error)
 
 	mu       sync.Mutex
 	cached   *cachedDialer
 	inFlight *pendingSearch
-	// evicted is set from an eviction until the search after it finishes.
-	// backoff, retryAt and lastErr hold off searches after it fails.
-	evicted bool
+	// backoff and retryAt hold off a refresh after one fails.
 	backoff time.Duration
 	retryAt time.Time
-	lastErr error
 }
 
 // cachedDialer is a search's result. Held by pointer so a dial's outcome is
@@ -152,15 +153,12 @@ type pendingSearch struct {
 	err    error
 }
 
-// await returns the domain's dialer, starting a search on first use and joining
-// one already under way otherwise. ctx bounds only the wait — the search runs to
-// completion on its own goroutine, so work a caller gave up on still serves
-// whoever comes next.
+// await returns the domain's dialer: the cached one if any, even while a
+// refresh runs, and otherwise the result of a search it starts or joins. ctx
+// bounds only the wait — the search runs to completion on its own goroutine,
+// so work a caller gave up on still serves whoever comes next.
 func (s *smartSearch) await(ctx context.Context) (*cachedDialer, error) {
-	cached, pending, err := s.begin()
-	if err != nil {
-		return nil, err
-	}
+	cached, pending := s.begin()
 	if cached != nil {
 		return cached, nil
 	}
@@ -174,25 +172,27 @@ func (s *smartSearch) await(ctx context.Context) (*cachedDialer, error) {
 
 // begin hands the search back rather than waiting on it, so the caller that
 // starts one can abandon it on its own context just as a joiner can.
-func (s *smartSearch) begin() (*cachedDialer, *pendingSearch, error) {
+func (s *smartSearch) begin() (*cachedDialer, *pendingSearch) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cached != nil {
-		return s.cached, nil, nil
+		return s.cached, nil
 	}
+	return nil, s.startLocked()
+}
+
+// startLocked returns the search in flight, starting one if there is none.
+func (s *smartSearch) startLocked() *pendingSearch {
 	if s.inFlight == nil {
-		if now().Before(s.retryAt) {
-			return nil, nil, fmt.Errorf("smart dialer search backing off: %w", s.lastErr)
-		}
 		s.inFlight = &pendingSearch{done: make(chan struct{})}
 		go s.run(s.inFlight)
 	}
-	return nil, s.inFlight, nil
+	return s.inFlight
 }
 
-// run remembers a successful search and deliberately forgets a failed one, so a
+// run caches a successful search and deliberately forgets a failed one, so a
 // domain blocked at first contact recovers on a later dial without a restart.
-// A failed search after an eviction also backs off the next (minSearchBackoff).
+// A failed refresh keeps the cached strategy and backs off the next one.
 func (s *smartSearch) run(pending *pendingSearch) {
 	var dialer transport.StreamDialer
 	defer func() {
@@ -208,34 +208,37 @@ func (s *smartSearch) run(pending *pendingSearch) {
 		case pending.err == nil:
 			pending.cached = &cachedDialer{dialer: dialer}
 			s.cached = pending.cached
-			s.backoff, s.retryAt, s.lastErr = 0, time.Time{}, nil
-		case s.evicted || s.backoff > 0:
+			s.backoff, s.retryAt = 0, time.Time{}
+		case s.cached != nil:
 			s.backoff = min(max(2*s.backoff, minSearchBackoff), maxSearchBackoff)
 			s.retryAt = now().Add(s.backoff)
-			s.lastErr = pending.err
 		}
-		s.evicted = false
 		s.mu.Unlock()
 		close(pending.done)
 	}()
 	dialer, pending.err = s.build()
 }
 
-// dialSucceeded clears c's run of failures.
+// dialSucceeded clears c's run of failures and, if c is still cached, any
+// refresh backoff: the strategy works, so the next run of failures is news.
 func (s *smartSearch) dialSucceeded(c *cachedDialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c.failures = 0
+	if s.cached == c {
+		s.backoff, s.retryAt = 0, time.Time{}
+	}
 }
 
-// dialFailed counts a failed dial against c and forgets it, if it is still the
-// cached result, once maxCachedDialFailures have failed in a row.
+// dialFailed counts a failed dial against c and, once maxCachedDialFailures
+// have failed in a row on the cached strategy, starts a refresh unless one is
+// running or backing off.
 func (s *smartSearch) dialFailed(c *cachedDialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c.failures++
-	if c.failures >= maxCachedDialFailures && s.cached == c {
-		s.evicted, s.cached = true, nil
+	if c.failures >= maxCachedDialFailures && s.cached == c && !now().Before(s.retryAt) {
+		s.startLocked()
 	}
 }
 
