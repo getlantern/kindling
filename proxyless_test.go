@@ -411,10 +411,10 @@ func TestWithProxyless_FallbackHostFailuresDontEvict(t *testing.T) {
 	}
 }
 
-// When evicting a strategy leads to a search that fails, as for a host that is
-// down, the old strategy goes back in place and is not evicted again until
-// evictionCooldown has passed: one search per cooldown, not one per dial.
-func TestWithProxyless_FailedReSearchRestoresAndCoolsDown(t *testing.T) {
+// When the search after an eviction fails, as for a host that is down, dials
+// fail fast with its error and the next search waits for a backoff that doubles
+// on each failure and resets on success: one search per backoff, not per dial.
+func TestWithProxyless_FailedReSearchBacksOff(t *testing.T) {
 	clock := time.Unix(1_800_000_000, 0)
 	origNow := now
 	now = func() time.Time { return clock }
@@ -422,10 +422,11 @@ func TestWithProxyless_FailedReSearchRestoresAndCoolsDown(t *testing.T) {
 
 	var searches atomic.Int32
 	var searchFails, failing atomic.Bool
+	errProbe := errors.New("probe failed")
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
 		searches.Add(1)
 		if searchFails.Load() {
-			return nil, errors.New("probe failed")
+			return nil, errProbe
 		}
 		return switchableDialer{&failing}, nil
 	})
@@ -436,33 +437,55 @@ func TestWithProxyless_FailedReSearchRestoresAndCoolsDown(t *testing.T) {
 	if err := dialSmart(t, k, "example.com:443"); err != nil {
 		t.Fatalf("first dial error = %v", err)
 	}
+	expectSearches := func(want int32, when string) {
+		t.Helper()
+		if got := searches.Load(); got != want {
+			t.Fatalf("searches %s = %d; want %d", when, got, want)
+		}
+	}
 
-	// The host goes down: every strategy fails, so does the re-search.
+	// The host goes down: every strategy fails, and so does the re-search.
 	failing.Store(true)
 	searchFails.Store(true)
 	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	// This dial joins the re-search, which fails and restores the old strategy.
-	if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errStrategyBroken) {
-		t.Fatalf("dial during failed re-search error = %v; want the restored strategy's %v", err, errStrategyBroken)
+	// The third failure evicted; this dial starts the re-search, which fails.
+	if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errProbe) {
+		t.Fatalf("dial starting the re-search error = %v; want %v", err, errProbe)
 	}
-	if got := searches.Load(); got != 2 {
-		t.Fatalf("searches after eviction = %d; want 2", got)
+	expectSearches(2, "after the eviction")
+	for range 5 {
+		if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errProbe) {
+			t.Fatalf("dial during backoff error = %v; want it to fail fast with %v", err, errProbe)
+		}
 	}
-	for range maxCachedDialFailures * 3 {
-		_ = dialSmart(t, k, "example.com:443")
-	}
-	if got := searches.Load(); got != 2 {
-		t.Fatalf("searches within the cooldown = %d; want 2 (no re-search)", got)
-	}
+	expectSearches(2, "within the first backoff")
 
-	// After the cooldown the strategy can be evicted, and searched, again.
-	clock = clock.Add(evictionCooldown)
-	for range maxCachedDialFailures + 1 {
+	// The backoff doubles while searches keep failing.
+	clock = clock.Add(minSearchBackoff)
+	_ = dialSmart(t, k, "example.com:443")
+	expectSearches(3, "after the first backoff")
+	clock = clock.Add(minSearchBackoff)
+	_ = dialSmart(t, k, "example.com:443")
+	expectSearches(3, "within the doubled backoff")
+
+	// The host recovers: the next search succeeds and resets the backoff.
+	clock = clock.Add(minSearchBackoff)
+	searchFails.Store(false)
+	failing.Store(false)
+	if err := dialSmart(t, k, "example.com:443"); err != nil {
+		t.Fatalf("dial after recovery error = %v", err)
+	}
+	expectSearches(4, "after recovery")
+	failing.Store(true)
+	searchFails.Store(true)
+	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	if got := searches.Load(); got != 3 {
-		t.Errorf("searches after the cooldown = %d; want 3", got)
-	}
+	_ = dialSmart(t, k, "example.com:443")
+	expectSearches(5, "after a second eviction")
+	clock = clock.Add(minSearchBackoff)
+	_ = dialSmart(t, k, "example.com:443")
+	expectSearches(6, "after a reset backoff")
 }

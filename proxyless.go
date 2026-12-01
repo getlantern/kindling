@@ -26,12 +26,15 @@ const smartSearchTimeout = 60 * time.Second
 // it no longer does, e.g. after a VPN starts routing through a local proxy.
 const maxCachedDialFailures = 3
 
-// evictionCooldown is how long a domain keeps its cached strategy, without
-// evicting it again, after evicting it led to a search that failed. A host
-// that is down fails every strategy, so the search finds nothing better; the
-// old strategy goes back in place and dials fail fast, as they did before,
-// with one search per cooldown rather than one per dial.
-var evictionCooldown = 5 * time.Minute
+// After an eviction, a failed search holds off the next one for a backoff that
+// starts at minSearchBackoff and doubles to maxSearchBackoff, resetting when a
+// search succeeds. Meanwhile dials fail fast with the last search's error. A
+// host that is down then costs one search per backoff, not one per dial, and a
+// search that failed while the network was settling is retried soon.
+var (
+	minSearchBackoff = 30 * time.Second
+	maxSearchBackoff = 5 * time.Minute
+)
 
 // now is a seam for tests.
 var now = time.Now
@@ -125,10 +128,12 @@ type smartSearch struct {
 	mu       sync.Mutex
 	cached   *cachedDialer
 	inFlight *pendingSearch
-	// evicted is the strategy dialFailed dropped, restored if the search that
-	// replaces it fails; noEvictUntil is when it may be dropped again.
-	evicted      *cachedDialer
-	noEvictUntil time.Time
+	// evicted is set from an eviction until the search after it finishes.
+	// backoff, retryAt and lastErr hold off searches after it fails.
+	evicted bool
+	backoff time.Duration
+	retryAt time.Time
+	lastErr error
 }
 
 // cachedDialer is a search's result. Held by pointer so a dial's outcome is
@@ -152,7 +157,10 @@ type pendingSearch struct {
 // completion on its own goroutine, so work a caller gave up on still serves
 // whoever comes next.
 func (s *smartSearch) await(ctx context.Context) (*cachedDialer, error) {
-	cached, pending := s.begin()
+	cached, pending, err := s.begin()
+	if err != nil {
+		return nil, err
+	}
 	if cached != nil {
 		return cached, nil
 	}
@@ -166,21 +174,25 @@ func (s *smartSearch) await(ctx context.Context) (*cachedDialer, error) {
 
 // begin hands the search back rather than waiting on it, so the caller that
 // starts one can abandon it on its own context just as a joiner can.
-func (s *smartSearch) begin() (*cachedDialer, *pendingSearch) {
+func (s *smartSearch) begin() (*cachedDialer, *pendingSearch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cached != nil {
-		return s.cached, nil
+		return s.cached, nil, nil
 	}
 	if s.inFlight == nil {
+		if now().Before(s.retryAt) {
+			return nil, nil, fmt.Errorf("smart dialer search backing off: %w", s.lastErr)
+		}
 		s.inFlight = &pendingSearch{done: make(chan struct{})}
 		go s.run(s.inFlight)
 	}
-	return nil, s.inFlight
+	return nil, s.inFlight, nil
 }
 
 // run remembers a successful search and deliberately forgets a failed one, so a
 // domain blocked at first contact recovers on a later dial without a restart.
+// A failed search after an eviction also backs off the next (minSearchBackoff).
 func (s *smartSearch) run(pending *pendingSearch) {
 	var dialer transport.StreamDialer
 	defer func() {
@@ -196,12 +208,13 @@ func (s *smartSearch) run(pending *pendingSearch) {
 		case pending.err == nil:
 			pending.cached = &cachedDialer{dialer: dialer}
 			s.cached = pending.cached
-		case s.evicted != nil:
-			s.evicted.failures = 0
-			s.cached, pending.cached, pending.err = s.evicted, s.evicted, nil
-			s.noEvictUntil = now().Add(evictionCooldown)
+			s.backoff, s.retryAt, s.lastErr = 0, time.Time{}, nil
+		case s.evicted || s.backoff > 0:
+			s.backoff = min(max(2*s.backoff, minSearchBackoff), maxSearchBackoff)
+			s.retryAt = now().Add(s.backoff)
+			s.lastErr = pending.err
 		}
-		s.evicted = nil
+		s.evicted = false
 		s.mu.Unlock()
 		close(pending.done)
 	}()
@@ -216,14 +229,13 @@ func (s *smartSearch) dialSucceeded(c *cachedDialer) {
 }
 
 // dialFailed counts a failed dial against c and forgets it, if it is still the
-// cached result, once maxCachedDialFailures have failed in a row, unless an
-// eviction's failed search put it back less than evictionCooldown ago.
+// cached result, once maxCachedDialFailures have failed in a row.
 func (s *smartSearch) dialFailed(c *cachedDialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c.failures++
-	if c.failures >= maxCachedDialFailures && s.cached == c && !now().Before(s.noEvictUntil) {
-		s.evicted, s.cached = c, nil
+	if c.failures >= maxCachedDialFailures && s.cached == c {
+		s.evicted, s.cached = true, nil
 	}
 }
 
