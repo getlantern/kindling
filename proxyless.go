@@ -30,9 +30,9 @@ const maxCachedDialFailures = 3
 // Background searches start at least minSearchBackoff apart, so a reachable
 // but flaky host can't trigger them back to back. A failed one holds off the
 // next for a backoff that starts at minSearchBackoff and doubles to
-// maxSearchBackoff. A successful dial or search resets the backoff. The cached strategy stays in use throughout, so a host that
-// is down costs one search per backoff, and dials work again as soon as the
-// network does.
+// maxSearchBackoff. A successful dial or search resets the backoff. The cached
+// strategy stays in use throughout, so a host that is down costs one search per
+// backoff, and dials work again as soon as the network does.
 var (
 	minSearchBackoff = 30 * time.Second
 	maxSearchBackoff = 5 * time.Minute
