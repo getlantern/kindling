@@ -159,7 +159,7 @@ func TestWithProxyless_BlockedDomainDoesNotSinkSibling(t *testing.T) {
 // space, and several at once overran the iOS extension's 50 MB jetsam cap.
 func TestWithProxyless_SearchIsSingleFlight(t *testing.T) {
 	var searches atomic.Int32
-	var failing atomic.Bool // succeeding dials, so none counts toward eviction
+	var failing atomic.Bool // succeeding dials, so none counts toward a refresh
 	release := make(chan struct{})
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
 		searches.Add(1)
@@ -466,7 +466,47 @@ func TestWithProxyless_FailedRefreshKeepsStrategyAndBacksOff(t *testing.T) {
 		_ = dialSmart(t, k, "example.com:443")
 	}
 	waitSearches(t, &searches, 4, "after a reset backoff")
-	// Synchronize with the refresh's last read of now, under the search's lock,
-	// before Cleanup restores it.
+	// Take the search's lock after waitSearches' hold, so the refresh's last
+	// read of now, under that lock, happens before Cleanup restores it.
+	_ = dialSmart(t, k, "example.com:443")
+}
+
+// A reachable but flaky host can keep producing runs of failed dials whose
+// refreshes all succeed. Refreshes still start at least minSearchBackoff apart.
+func TestWithProxyless_RefreshesAreSpaced(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Unix(1_800_000_000, 0)
+	origNow := now
+	now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	advance := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
+	t.Cleanup(func() { now = origNow })
+
+	var searches atomic.Int32
+	var failing atomic.Bool
+	stubSearch(t, func(string) (transport.StreamDialer, error) {
+		searches.Add(1)
+		return switchableDialer{&failing}, nil
+	})
+	k, err := NewKindling("test", WithProxyless("example.com"))
+	if err != nil {
+		t.Fatalf("NewKindling() error = %v", err)
+	}
+	if err := dialSmart(t, k, "example.com:443"); err != nil {
+		t.Fatalf("first dial error = %v", err)
+	}
+	failing.Store(true)
+	for range maxCachedDialFailures {
+		_ = dialSmart(t, k, "example.com:443")
+	}
+	waitSearches(t, &searches, 2, "after the first run of failures")
+	for range maxCachedDialFailures * 2 {
+		_ = dialSmart(t, k, "example.com:443")
+	}
+	waitSearches(t, &searches, 2, "within minSearchBackoff of a successful refresh")
+	advance(minSearchBackoff)
+	for range maxCachedDialFailures {
+		_ = dialSmart(t, k, "example.com:443")
+	}
+	waitSearches(t, &searches, 3, "after minSearchBackoff")
 	_ = dialSmart(t, k, "example.com:443")
 }

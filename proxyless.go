@@ -27,9 +27,10 @@ const smartSearchTimeout = 60 * time.Second
 // local proxy.
 const maxCachedDialFailures = 3
 
-// A failed background search holds off the next for a backoff that starts at
-// minSearchBackoff and doubles to maxSearchBackoff. A successful dial or
-// search resets it. The cached strategy stays in use throughout, so a host that
+// Background searches start at least minSearchBackoff apart, so a reachable
+// but flaky host can't trigger them back to back. A failed one holds off the
+// next for a backoff that starts at minSearchBackoff and doubles to
+// maxSearchBackoff. A successful dial or search resets the backoff. The cached strategy stays in use throughout, so a host that
 // is down costs one search per backoff, and dials work again as soon as the
 // network does.
 var (
@@ -132,9 +133,11 @@ type smartSearch struct {
 	mu       sync.Mutex
 	cached   *cachedDialer
 	inFlight *pendingSearch
-	// backoff and retryAt hold off a refresh after one fails.
-	backoff time.Duration
-	retryAt time.Time
+	// backoff and retryAt hold off a refresh after one fails;
+	// nextRefresh spaces refreshes regardless of outcome.
+	backoff     time.Duration
+	retryAt     time.Time
+	nextRefresh time.Time
 }
 
 // cachedDialer is a search's result. Held by pointer so a dial's outcome is
@@ -232,12 +235,15 @@ func (s *smartSearch) dialSucceeded(c *cachedDialer) {
 
 // dialFailed counts a failed dial against c and, once maxCachedDialFailures
 // have failed in a row on the cached strategy, starts a refresh unless one is
-// running or backing off.
+// running, backing off, or started less than minSearchBackoff ago.
 func (s *smartSearch) dialFailed(c *cachedDialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c.failures++
-	if c.failures >= maxCachedDialFailures && s.cached == c && !now().Before(s.retryAt) {
+	t := now()
+	if c.failures >= maxCachedDialFailures && s.cached == c && s.inFlight == nil &&
+		!t.Before(s.retryAt) && !t.Before(s.nextRefresh) {
+		s.nextRefresh = t.Add(minSearchBackoff)
 		s.startLocked()
 	}
 }
