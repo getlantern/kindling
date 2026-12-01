@@ -19,6 +19,13 @@ import (
 // pins the search goroutine for the life of the process.
 const smartSearchTimeout = 60 * time.Second
 
+// maxCachedDialFailures is how many dials in a row a cached strategy may fail
+// before it is forgotten and the next dial searches again. A strategy can stop
+// working without the search knowing: one that needs the raw socket (disorder)
+// wins while the caller's dialer still returns one, then fails every dial once
+// it no longer does, e.g. after a VPN starts routing through a local proxy.
+const maxCachedDialFailures = 3
+
 // lazySmartDialer dials through one Outline smart dialer per domain, each built
 // by a strategy search that starts on first dial rather than at construction.
 //
@@ -65,11 +72,19 @@ func (l *lazySmartDialer) DialStream(ctx context.Context, addr string) (transpor
 	if err != nil {
 		return nil, err
 	}
-	dialer, err := search.await(ctx)
+	cached, err := search.await(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return dialer.DialStream(ctx, addr)
+	conn, err := cached.dialer.DialStream(ctx, addr)
+	switch {
+	case err == nil:
+		search.dialSucceeded(cached)
+	case ctx.Err() == nil:
+		// A dial the caller gave up on says nothing about the strategy.
+		search.dialFailed(cached)
+	}
+	return conn, err
 }
 
 // searchFor returns the search for addr's host, falling back to the first
@@ -95,8 +110,15 @@ type smartSearch struct {
 	build func() (transport.StreamDialer, error)
 
 	mu       sync.Mutex
-	dialer   transport.StreamDialer
+	cached   *cachedDialer
 	inFlight *pendingSearch
+}
+
+// cachedDialer is a search's result. Held by pointer so a dial's outcome is
+// credited to the entry it used, not to one a later search put in its place.
+type cachedDialer struct {
+	dialer   transport.StreamDialer
+	failures int // consecutive failed dials, guarded by smartSearch.mu
 }
 
 // pendingSearch is one attempt at building a domain's dialer. dialer and err
@@ -104,7 +126,7 @@ type smartSearch struct {
 // may read them without the lock.
 type pendingSearch struct {
 	done   chan struct{}
-	dialer transport.StreamDialer
+	cached *cachedDialer
 	err    error
 }
 
@@ -112,14 +134,14 @@ type pendingSearch struct {
 // one already under way otherwise. ctx bounds only the wait — the search runs to
 // completion on its own goroutine, so work a caller gave up on still serves
 // whoever comes next.
-func (s *smartSearch) await(ctx context.Context) (transport.StreamDialer, error) {
-	dialer, pending := s.begin()
-	if dialer != nil {
-		return dialer, nil
+func (s *smartSearch) await(ctx context.Context) (*cachedDialer, error) {
+	cached, pending := s.begin()
+	if cached != nil {
+		return cached, nil
 	}
 	select {
 	case <-pending.done:
-		return pending.dialer, pending.err
+		return pending.cached, pending.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -127,11 +149,11 @@ func (s *smartSearch) await(ctx context.Context) (transport.StreamDialer, error)
 
 // begin hands the search back rather than waiting on it, so the caller that
 // starts one can abandon it on its own context just as a joiner can.
-func (s *smartSearch) begin() (transport.StreamDialer, *pendingSearch) {
+func (s *smartSearch) begin() (*cachedDialer, *pendingSearch) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.dialer != nil {
-		return s.dialer, nil
+	if s.cached != nil {
+		return s.cached, nil
 	}
 	if s.inFlight == nil {
 		s.inFlight = &pendingSearch{done: make(chan struct{})}
@@ -143,22 +165,42 @@ func (s *smartSearch) begin() (transport.StreamDialer, *pendingSearch) {
 // run remembers a successful search and deliberately forgets a failed one, so a
 // domain blocked at first contact recovers on a later dial without a restart.
 func (s *smartSearch) run(pending *pendingSearch) {
+	var dialer transport.StreamDialer
 	defer func() {
 		if r := recover(); r != nil {
-			pending.dialer, pending.err = nil, fmt.Errorf("smart dialer search panicked: %v", r)
+			dialer, pending.err = nil, fmt.Errorf("smart dialer search panicked: %v", r)
 		}
-		if pending.err == nil && pending.dialer == nil {
+		if pending.err == nil && dialer == nil {
 			pending.err = errors.New("smart dialer search produced no dialer")
 		}
 		s.mu.Lock()
 		s.inFlight = nil
 		if pending.err == nil {
-			s.dialer = pending.dialer
+			pending.cached = &cachedDialer{dialer: dialer}
+			s.cached = pending.cached
 		}
 		s.mu.Unlock()
 		close(pending.done)
 	}()
-	pending.dialer, pending.err = s.build()
+	dialer, pending.err = s.build()
+}
+
+// dialSucceeded clears c's run of failures.
+func (s *smartSearch) dialSucceeded(c *cachedDialer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.failures = 0
+}
+
+// dialFailed counts a failed dial against c and forgets it, if it is still the
+// cached result, once maxCachedDialFailures have failed in a row.
+func (s *smartSearch) dialFailed(c *cachedDialer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.failures++
+	if c.failures >= maxCachedDialFailures && s.cached == c {
+		s.cached = nil
+	}
 }
 
 // aliasAddr returns the alias for addr's host, if any, and the address to dial.

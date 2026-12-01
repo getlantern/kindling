@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -266,5 +267,119 @@ func TestWithProxyless_UnknownHostUsesFirstDomain(t *testing.T) {
 func TestWithProxyless_NoDomains_ReturnsError(t *testing.T) {
 	if _, err := NewKindling("test", WithProxyless()); err == nil {
 		t.Error("NewKindling(WithProxyless()) = nil error; want an error")
+	}
+}
+
+// switchableDialer fails while failing is set and otherwise returns a pipe.
+type switchableDialer struct{ failing *atomic.Bool }
+
+var errStrategyBroken = errors.New("stub: strategy no longer works")
+
+func (d switchableDialer) DialStream(context.Context, string) (transport.StreamConn, error) {
+	if d.failing.Load() {
+		return nil, errStrategyBroken
+	}
+	c, peer := net.Pipe()
+	_ = peer.Close()
+	return pipeStreamConn{c}, nil
+}
+
+type pipeStreamConn struct{ net.Conn }
+
+func (pipeStreamConn) CloseRead() error  { return nil }
+func (pipeStreamConn) CloseWrite() error { return nil }
+
+// A cached strategy can stop working for every dial, e.g. disorder once a VPN
+// routes the base dialer through a local proxy. After maxCachedDialFailures in
+// a row it is forgotten, and the next dial searches again.
+func TestWithProxyless_FailingStrategyIsSearchedAgain(t *testing.T) {
+	var searches atomic.Int32
+	var failing atomic.Bool
+	stubSearch(t, func(string) (transport.StreamDialer, error) {
+		searches.Add(1)
+		return switchableDialer{&failing}, nil
+	})
+	k, err := NewKindling("test", WithProxyless("example.com"))
+	if err != nil {
+		t.Fatalf("NewKindling() error = %v", err)
+	}
+
+	if err := dialSmart(t, k, "example.com:443"); err != nil {
+		t.Fatalf("first dial error = %v", err)
+	}
+	failing.Store(true)
+	for i := range maxCachedDialFailures {
+		if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errStrategyBroken) {
+			t.Fatalf("failing dial %d error = %v; want %v", i, err, errStrategyBroken)
+		}
+	}
+	if got := searches.Load(); got != 1 {
+		t.Fatalf("searches before the threshold is crossed by a new dial = %d; want 1", got)
+	}
+	failing.Store(false)
+	if err := dialSmart(t, k, "example.com:443"); err != nil {
+		t.Fatalf("dial after re-search error = %v", err)
+	}
+	if got := searches.Load(); got != 2 {
+		t.Errorf("searches = %d; want 2 (the failing strategy must be searched again)", got)
+	}
+}
+
+// Failures separated by a success don't add up: an occasional failed dial is
+// the network, not the strategy.
+func TestWithProxyless_SuccessResetsFailureRun(t *testing.T) {
+	var searches atomic.Int32
+	var failing atomic.Bool
+	stubSearch(t, func(string) (transport.StreamDialer, error) {
+		searches.Add(1)
+		return switchableDialer{&failing}, nil
+	})
+	k, err := NewKindling("test", WithProxyless("example.com"))
+	if err != nil {
+		t.Fatalf("NewKindling() error = %v", err)
+	}
+	for round := range 3 {
+		failing.Store(true)
+		for range maxCachedDialFailures - 1 {
+			_ = dialSmart(t, k, "example.com:443")
+		}
+		failing.Store(false)
+		if err := dialSmart(t, k, "example.com:443"); err != nil {
+			t.Fatalf("round %d: successful dial error = %v", round, err)
+		}
+	}
+	if got := searches.Load(); got != 1 {
+		t.Errorf("searches = %d; want 1 (no run reached %d failures)", got, maxCachedDialFailures)
+	}
+}
+
+// A dial whose caller gave up says nothing about the strategy.
+func TestWithProxyless_CanceledDialsDontCount(t *testing.T) {
+	var searches atomic.Int32
+	var failing atomic.Bool
+	failing.Store(true)
+	stubSearch(t, func(string) (transport.StreamDialer, error) {
+		searches.Add(1)
+		return switchableDialer{&failing}, nil
+	})
+	k, err := NewKindling("test", WithProxyless("example.com"))
+	if err != nil {
+		t.Fatalf("NewKindling() error = %v", err)
+	}
+	// Prime the cache with a live context so the search itself isn't abandoned.
+	_ = dialSmart(t, k, "example.com:443")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range maxCachedDialFailures * 2 {
+		_ = dialSmartCtx(t, ctx, k, "example.com:443")
+	}
+	// A live dial joins any search the canceled ones started, so a wrongly
+	// counted failure shows up in searches rather than racing the check.
+	failing.Store(false)
+	if err := dialSmart(t, k, "example.com:443"); err != nil {
+		t.Fatalf("live dial error = %v", err)
+	}
+	if got := searches.Load(); got != 1 {
+		t.Errorf("searches = %d; want 1 (canceled dials must not count)", got)
 	}
 }
