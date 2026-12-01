@@ -290,17 +290,61 @@ type pipeStreamConn struct{ net.Conn }
 func (pipeStreamConn) CloseRead() error  { return nil }
 func (pipeStreamConn) CloseWrite() error { return nil }
 
-// waitSearches waits for searches to reach want, since a refresh runs in the
-// background, then holds briefly to catch one past it.
-func waitSearches(t *testing.T, searches *atomic.Int32, want int32, when string) {
+// searchTracker counts the searches that start while it is installed, and
+// which of those have finished, through searchHooks. A search left running by
+// an earlier test is ignored.
+type searchTracker struct {
+	mu       sync.Mutex
+	started  map[*pendingSearch]bool
+	finished int32
+}
+
+func trackSearches(t *testing.T) *searchTracker {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for searches.Load() < want && time.Now().Before(deadline) {
+	tr := &searchTracker{started: make(map[*pendingSearch]bool)}
+	searchHooks.Store(&searchHookFuncs{
+		started: func(p *pendingSearch) {
+			tr.mu.Lock()
+			tr.started[p] = true
+			tr.mu.Unlock()
+		},
+		finished: func(p *pendingSearch) {
+			tr.mu.Lock()
+			if tr.started[p] {
+				tr.finished++
+			}
+			tr.mu.Unlock()
+		},
+	})
+	t.Cleanup(func() { searchHooks.Store(nil) })
+	return tr
+}
+
+func (tr *searchTracker) counts() (started, finished int32) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return int32(len(tr.started)), tr.finished
+}
+
+// waitSearches waits until every search started so far has finished, so its
+// result is in place before the test dials, advances the clock or restores a
+// seam, then checks how many have started. A search starts synchronously in the
+// dial that triggers it, so the count is exact once the dials have returned.
+func waitSearches(t *testing.T, tr *searchTracker, want int32, when string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		started, finished := tr.counts()
+		if finished == started {
+			if started != want {
+				t.Fatalf("searches %s = %d; want %d", when, started, want)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("searches %s: %d started, only %d finished", when, started, finished)
+		}
 		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond)
-	if got := searches.Load(); got != want {
-		t.Fatalf("searches %s = %d; want %d", when, got, want)
 	}
 }
 
@@ -309,6 +353,7 @@ func waitSearches(t *testing.T, searches *atomic.Int32, want int32, when string)
 // a row a search runs in the background, and its strategy replaces the cached
 // one.
 func TestWithProxyless_RefreshReplacesBrokenStrategy(t *testing.T) {
+	tr := trackSearches(t)
 	var searches atomic.Int32
 	var oldBroken, newBroken atomic.Bool
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
@@ -330,9 +375,9 @@ func TestWithProxyless_RefreshReplacesBrokenStrategy(t *testing.T) {
 			t.Fatalf("failing dial %d error = %v; want %v", i, err, errStrategyBroken)
 		}
 	}
-	waitSearches(t, &searches, 1, "below the threshold")
+	waitSearches(t, tr, 1, "below the threshold")
 	_ = dialSmart(t, k, "example.com:443")
-	waitSearches(t, &searches, 2, "after the threshold")
+	waitSearches(t, tr, 2, "after the threshold")
 	if err := dialSmart(t, k, "example.com:443"); err != nil {
 		t.Errorf("dial after refresh error = %v; want the new strategy to be used", err)
 	}
@@ -341,6 +386,7 @@ func TestWithProxyless_RefreshReplacesBrokenStrategy(t *testing.T) {
 // Failures separated by a success don't add up: an occasional failed dial is
 // the network, not the strategy.
 func TestWithProxyless_SuccessResetsFailureRun(t *testing.T) {
+	tr := trackSearches(t)
 	var searches atomic.Int32
 	var failing atomic.Bool
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
@@ -361,11 +407,12 @@ func TestWithProxyless_SuccessResetsFailureRun(t *testing.T) {
 			t.Fatalf("round %d: successful dial error = %v", round, err)
 		}
 	}
-	waitSearches(t, &searches, 1, "with no run reaching the threshold")
+	waitSearches(t, tr, 1, "with no run reaching the threshold")
 }
 
 // A dial whose caller gave up says nothing about the strategy.
 func TestWithProxyless_CanceledDialsDontCount(t *testing.T) {
+	tr := trackSearches(t)
 	var searches atomic.Int32
 	var failing atomic.Bool
 	failing.Store(true)
@@ -384,12 +431,13 @@ func TestWithProxyless_CanceledDialsDontCount(t *testing.T) {
 	for range maxCachedDialFailures * 2 {
 		_ = dialSmartCtx(t, ctx, k, "example.com:443")
 	}
-	waitSearches(t, &searches, 1, "after canceled dials")
+	waitSearches(t, tr, 1, "after canceled dials")
 }
 
 // A host that isn't configured borrows the first domain's strategy; its
 // failures must not refresh that strategy, which searching can't fix for it.
 func TestWithProxyless_FallbackHostFailuresDontCount(t *testing.T) {
+	tr := trackSearches(t)
 	var searches atomic.Int32
 	var failing atomic.Bool
 	failing.Store(true)
@@ -404,7 +452,7 @@ func TestWithProxyless_FallbackHostFailuresDontCount(t *testing.T) {
 	for range maxCachedDialFailures * 2 {
 		_ = dialSmart(t, k, "unlisted.example.org:443")
 	}
-	waitSearches(t, &searches, 1, "after fallback dials")
+	waitSearches(t, tr, 1, "after fallback dials")
 }
 
 // When the host is down, or the network is, every strategy fails and so does a
@@ -418,6 +466,7 @@ func TestWithProxyless_FailedRefreshKeepsStrategyAndBacksOff(t *testing.T) {
 	advance := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
 	t.Cleanup(func() { now = origNow })
 
+	tr := trackSearches(t)
 	var searches atomic.Int32
 	var searchFails, failing atomic.Bool
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
@@ -440,20 +489,20 @@ func TestWithProxyless_FailedRefreshKeepsStrategyAndBacksOff(t *testing.T) {
 	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	waitSearches(t, &searches, 2, "after the first run of failures")
+	waitSearches(t, tr, 2, "after the first run of failures")
 	for range 5 {
 		if err := dialSmart(t, k, "example.com:443"); !errors.Is(err, errStrategyBroken) {
 			t.Fatalf("dial during backoff error = %v; want the cached strategy tried (%v)", err, errStrategyBroken)
 		}
 	}
-	waitSearches(t, &searches, 2, "within the first backoff")
+	waitSearches(t, tr, 2, "within the first backoff")
 
 	advance(minSearchBackoff)
 	_ = dialSmart(t, k, "example.com:443")
-	waitSearches(t, &searches, 3, "after the first backoff")
+	waitSearches(t, tr, 3, "after the first backoff")
 	advance(minSearchBackoff)
 	_ = dialSmart(t, k, "example.com:443")
-	waitSearches(t, &searches, 3, "within the doubled backoff")
+	waitSearches(t, tr, 3, "within the doubled backoff")
 
 	// The network comes back: the cached strategy works at once, and the
 	// success resets the backoff.
@@ -465,10 +514,7 @@ func TestWithProxyless_FailedRefreshKeepsStrategyAndBacksOff(t *testing.T) {
 	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	waitSearches(t, &searches, 4, "after a reset backoff")
-	// Take the search's lock after waitSearches' hold, so the refresh's last
-	// read of now, under that lock, happens before Cleanup restores it.
-	_ = dialSmart(t, k, "example.com:443")
+	waitSearches(t, tr, 4, "after a reset backoff")
 }
 
 // A reachable but flaky host can keep producing runs of failed dials whose
@@ -481,6 +527,7 @@ func TestWithProxyless_RefreshesAreSpaced(t *testing.T) {
 	advance := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
 	t.Cleanup(func() { now = origNow })
 
+	tr := trackSearches(t)
 	var searches atomic.Int32
 	var failing atomic.Bool
 	stubSearch(t, func(string) (transport.StreamDialer, error) {
@@ -498,15 +545,14 @@ func TestWithProxyless_RefreshesAreSpaced(t *testing.T) {
 	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	waitSearches(t, &searches, 2, "after the first run of failures")
+	waitSearches(t, tr, 2, "after the first run of failures")
 	for range maxCachedDialFailures * 2 {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	waitSearches(t, &searches, 2, "within minSearchBackoff of a successful refresh")
+	waitSearches(t, tr, 2, "within minSearchBackoff of a successful refresh")
 	advance(minSearchBackoff)
 	for range maxCachedDialFailures {
 		_ = dialSmart(t, k, "example.com:443")
 	}
-	waitSearches(t, &searches, 3, "after minSearchBackoff")
-	_ = dialSmart(t, k, "example.com:443")
+	waitSearches(t, tr, 3, "after minSearchBackoff")
 }

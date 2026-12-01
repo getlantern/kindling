@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.getoutline.org/sdk/transport"
@@ -40,6 +41,12 @@ var (
 
 // now is a seam for tests.
 var now = time.Now
+
+// searchHooks is a seam for tests: started runs, under the search's lock, when a
+// search starts; finished runs once its result is recorded and published.
+type searchHookFuncs struct{ started, finished func(*pendingSearch) }
+
+var searchHooks atomic.Pointer[searchHookFuncs]
 
 // lazySmartDialer dials through one Outline smart dialer per domain, each built
 // by a strategy search that starts on first dial rather than at construction.
@@ -188,6 +195,9 @@ func (s *smartSearch) begin() (*cachedDialer, *pendingSearch) {
 func (s *smartSearch) startLocked() *pendingSearch {
 	if s.inFlight == nil {
 		s.inFlight = &pendingSearch{done: make(chan struct{})}
+		if h := searchHooks.Load(); h != nil {
+			h.started(s.inFlight)
+		}
 		go s.run(s.inFlight)
 	}
 	return s.inFlight
@@ -218,6 +228,9 @@ func (s *smartSearch) run(pending *pendingSearch) {
 		}
 		s.mu.Unlock()
 		close(pending.done)
+		if h := searchHooks.Load(); h != nil {
+			h.finished(pending)
+		}
 	}()
 	dialer, pending.err = s.build()
 }
