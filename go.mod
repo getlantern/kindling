@@ -10,7 +10,7 @@ replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.
 
 require (
 	github.com/getlantern/amp v0.0.0-20260606002220-a8629924577c
-	github.com/getlantern/domainfront v0.0.0-20261026202828-9727b2f2a34a
+	github.com/getlantern/domainfront v0.0.0-20261207001523-ec3b1b0cd00b
 	github.com/stretchr/testify v1.12.1
 	golang.getoutline.org/sdk v0.1.0
 	golang.getoutline.org/sdk/x v0.3.0
